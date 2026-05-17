@@ -1,0 +1,146 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  ADMIN
+  USER
+  TOUR_GUIDE_OFFICIAL
+  TOUR_GUIDE_FREELANCER
+  DRIVER
+}
+
+enum Provider {
+  LOCAL
+  GOOGLE
+}
+
+enum BookingType {
+  PRIVATE
+  GROUP
+}
+
+enum BookingStatus {
+  PENDING
+  ASSIGNED
+  CANCELLED
+}
+
+enum AuditAction {
+  CREATE
+  UPDATE
+  DELETE
+}
+
+model User {
+  id            String    @id @default(uuid())
+  email         String    @unique
+  fullname      String
+  password      String?
+  loginAttempts Int       @default(0)
+  lockedUntil   DateTime?
+  role          Role      @default(USER)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  accounts       Account[]
+  auditLogs      AuditLog[]
+  guidedBookings Booking[] @relation("TourGuideBookings")
+  drivenBookings Booking[] @relation("DriverBookings")
+  dayOffs        DayOff[]
+}
+
+model Account {
+  id                String   @id @default(uuid())
+  userId            String
+  user              User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  provider          Provider
+  providerAccountId String?
+  accessToken       String?
+  refreshToken      String?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@unique([provider, providerAccountId])
+}
+
+model RolePermission {
+  id        String @id @default(uuid())
+  route     String
+  canRead   Boolean @default(false)
+  canUpdate Boolean @default(false)
+  canDelete Boolean @default(false)
+  role      Role
+
+  @@unique([role, route])
+}
+
+model AuditLog {
+  id        String      @id @default(uuid())
+  userId    String?
+  user      User?       @relation(fields: [userId], references: [id], onDelete: SetNull)
+  action    AuditAction
+  entity    String
+  entityId  String?
+  changes   Json?
+  createdAt DateTime    @default(now())
+}
+
+model Tour {
+  id          String   @id @default(uuid())
+  name        String
+  price       Float    @default(0)
+  discount    Float    @default(0)
+  duration    Int      @default(1)
+  description String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  bookings Booking[]
+}
+
+model Booking {
+  id                String        @id @default(uuid())
+  tourId            String
+  tour              Tour          @relation(fields: [tourId], references: [id])
+  pax               Int
+  type              BookingType
+  totalPrice        Float
+  coordinates       String?
+  tourGuideId       String?
+  tourGuide         User?         @relation("TourGuideBookings", fields: [tourGuideId], references: [id])
+  driverId          String?
+  driver            User?         @relation("DriverBookings", fields: [driverId], references: [id])
+  note              String?
+  feedbackTourGuide String?
+  feedbackDriver    String?
+  status            BookingStatus @default(PENDING)
+  busIndex          Int?
+  startDate         DateTime?
+  endDate           DateTime?
+  sortOrder         Int           @default(0)
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+}
+
+model DayOff {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  date      DateTime
+  reason    String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([userId, date])
+}
+
+model Setting {
+  key   String @id
+  value String
+}
