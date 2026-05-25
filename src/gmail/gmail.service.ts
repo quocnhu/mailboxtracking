@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { google } from 'googleapis';
 import { GoogleAuth } from 'google-auth-library';
+import * as cheerio from 'cheerio';
 import { GmailStorage } from './gmail.storage';
 
 @Injectable()
@@ -18,6 +19,7 @@ export class GmailService {
       keyFile:
         process.env
           .GOOGLE_APPLICATION_CREDENTIALS,
+
       scopes: [
         'https://www.googleapis.com/auth/cloud-platform',
       ],
@@ -43,9 +45,11 @@ export class GmailService {
   // GENERATE GOOGLE LOGIN URL
   // =========================================
   generateAuthUrl() {
+
     return this.oauth2Client.generateAuthUrl({
       access_type: 'offline',
       prompt: 'consent',
+
       scope: [
         'https://www.googleapis.com/auth/gmail.readonly',
         'https://www.googleapis.com/auth/gmail.modify',
@@ -57,6 +61,7 @@ export class GmailService {
   // EXCHANGE CODE -> TOKENS
   // =========================================
   async getTokens(code: string) {
+
     const { tokens } =
       await this.oauth2Client.getToken(code);
 
@@ -64,6 +69,7 @@ export class GmailService {
     // SAVE REFRESH TOKEN
     // =========================================
     if (tokens.refresh_token) {
+
       this.storage.saveRefreshToken(
         tokens.refresh_token,
       );
@@ -80,6 +86,7 @@ export class GmailService {
   // LOAD OAUTH CLIENT
   // =========================================
   getOAuthClient() {
+
     const refreshToken =
       this.storage.getRefreshToken();
 
@@ -94,6 +101,7 @@ export class GmailService {
   // START OR RENEW GMAIL WATCH
   // =========================================
   async startWatch() {
+
     const auth = this.getOAuthClient();
 
     const gmail = google.gmail({
@@ -104,10 +112,12 @@ export class GmailService {
     const response =
       await gmail.users.watch({
         userId: 'me',
+
         requestBody: {
           topicName:
             process.env
               .GOOGLE_PUBSUB_TOPIC,
+
           labelIds: ['INBOX'],
         },
       });
@@ -121,6 +131,7 @@ export class GmailService {
     // SAVE WATCH EXPIRATION
     // =========================================
     if (response.data.expiration) {
+
       this.storage.saveWatchExpiration(
         response.data.expiration.toString(),
       );
@@ -130,6 +141,7 @@ export class GmailService {
     // SAVE INITIAL HISTORY ID
     // =========================================
     if (response.data.historyId) {
+
       this.storage.saveLastHistoryId(
         response.data.historyId.toString(),
       );
@@ -144,6 +156,7 @@ export class GmailService {
   async getHistory(
     startHistoryId: string,
   ) {
+
     const auth = this.getOAuthClient();
 
     const gmail = google.gmail({
@@ -154,7 +167,9 @@ export class GmailService {
     const history =
       await gmail.users.history.list({
         userId: 'me',
+
         startHistoryId,
+
         historyTypes: [
           'messageAdded',
         ],
@@ -169,6 +184,7 @@ export class GmailService {
   async getMessage(
     messageId: string,
   ) {
+
     const auth = this.getOAuthClient();
 
     const gmail = google.gmail({
@@ -186,9 +202,70 @@ export class GmailService {
   }
 
   // =========================================
+  // NORMALIZE GMAIL BASE64
+  // =========================================
+  decodeBase64(data: string) {
+
+    return Buffer.from(
+      data
+        .replace(/-/g, '+')
+        .replace(/_/g, '/'),
+      'base64',
+    ).toString('utf8');
+  }
+
+  // =========================================
+  // RECURSIVE MIME PART SEARCH
+  // =========================================
+  findPart(
+    parts: any[],
+    mimeType: string,
+  ): any {
+
+    for (const part of parts || []) {
+
+      if (
+        part.mimeType === mimeType
+      ) {
+        return part;
+      }
+
+      if (part.parts) {
+
+        const nested =
+          this.findPart(
+            part.parts,
+            mimeType,
+          );
+
+        if (nested) {
+          return nested;
+        }
+      }
+    }
+
+    return null;
+  }
+
+  // =========================================
+  // SAFE REGEX EXTRACT
+  // =========================================
+  extract(
+    text: string,
+    regex: RegExp,
+  ) {
+
+    return text
+      ?.match(regex)?.[1]
+      ?.replace(/\s+/g, ' ')
+      ?.trim();
+  }
+
+  // =========================================
   // PARSE EMAIL CONTENT
   // =========================================
   parseEmail(message: any) {
+
     const headers =
       message.payload?.headers || [];
 
@@ -200,49 +277,556 @@ export class GmailService {
       )?.value;
 
     // =========================================
-    // EXTRACT EMAIL BODY
+    // RECURSIVE MIME SEARCH
     // =========================================
-    let body = '';
+    const findPart = (
+      parts: any[],
+      mimeType: string,
+    ): any => {
 
-    const parts =
-      message.payload?.parts || [];
+      for (const part of parts || []) {
 
-    for (const part of parts) {
-
-      // =========================================
-      // TEXT BODY
-      // =========================================
-      if (
-        part.mimeType ===
-        'text/plain'
-      ) {
-
-        if (part.body?.data) {
-          body = Buffer.from(
-            part.body.data,
-            'base64',
-          ).toString();
+        if (
+          part.mimeType === mimeType
+        ) {
+          return part;
         }
 
-        break;
+        if (part.parts) {
+
+          const nested =
+            findPart(
+              part.parts,
+              mimeType,
+            );
+
+          if (nested) {
+            return nested;
+          }
+        }
       }
+
+      return null;
+    };
+
+    // =========================================
+    // FIND MIME PARTS
+    // =========================================
+    const htmlPart =
+      findPart(
+        message.payload?.parts || [],
+        'text/html',
+      );
+
+    const textPart =
+      findPart(
+        message.payload?.parts || [],
+        'text/plain',
+      );
+
+    let html = '';
+    let body = '';
+
+    // =========================================
+    // HTML CONTENT
+    // =========================================
+    if (htmlPart?.body?.data) {
+
+      html = this.decodeBase64(
+        htmlPart.body.data,
+      );
     }
 
     // =========================================
-    // FALLBACK BODY
+    // TEXT CONTENT
     // =========================================
-    if (
-      !body &&
-      message.payload?.body?.data
-    ) {
-      body = Buffer.from(
-        message.payload.body.data,
-        'base64',
-      ).toString();
+    if (textPart?.body?.data) {
+
+      body = this.decodeBase64(
+        textPart.body.data,
+      );
     }
+
+    // =========================================
+    // LOAD HTML
+    // =========================================
+    const $ = cheerio.load(html);
+    // =========================================
+    // WEBSITE BOOKING PARSER
+    // =========================================
+
+    // =========================================
+    // TOUR NAME
+    // =========================================
+    const tourName =
+      $('b')
+        .first()
+        .text()
+        .trim() || null;
+
+    // =========================================
+    // PACKAGE NAME
+    // =========================================
+    let packageName = null;
+
+    $('tr').each((_, row) => {
+
+      const cols = $(row).find('td');
+
+      const key =
+        $(cols[0]).text().trim();
+
+      const value =
+        $(cols[1]).text().trim();
+
+      if (key === 'Package Name') {
+        packageName = value;
+      }
+    });
+
+    // =========================================
+    // TRIP DATE
+    // =========================================
+    let tripDate = null;
+
+    $('tr').each((_, row) => {
+
+      const cols = $(row).find('td');
+
+      const key =
+        $(cols[0]).text().trim();
+
+      const value =
+        $(cols[1]).text().trim();
+
+      if (key === 'Trip Date') {
+        tripDate = value;
+      }
+    });
+
+    // =========================================
+    // TRAVELLERS
+    // =========================================
+    let travellers = null;
+
+    $('tr').each((_, row) => {
+
+      const cols = $(row).find('td');
+
+      const key =
+        $(cols[0]).text().trim();
+
+      const value =
+        $(cols[1]).text().trim();
+
+      if (key === 'Travellers') {
+        travellers = value;
+      }
+    });
+
+    // =========================================
+    // ADULT
+    // =========================================
+    let adult = null;
+
+    $('tr').each((_, row) => {
+
+      const cols = $(row).find('td');
+
+      const key =
+        $(cols[0]).text().trim();
+
+      const value =
+        $(cols[1]).text().trim();
+
+      if (key === 'Adult') {
+        adult = value;
+      }
+    });
+
+    // =========================================
+    // CHILD
+    // =========================================
+    let child = null;
+
+    $('tr').each((_, row) => {
+
+      const cols = $(row).find('td');
+
+      const key =
+        $(cols[0]).text().trim();
+
+      const value =
+        $(cols[1]).text().trim();
+
+      if (key === 'Child 5-11 Yrs') {
+        child = value;
+      }
+    });
+
+    // =========================================
+    // INFANT
+    // =========================================
+    let infant = null;
+
+    $('tr').each((_, row) => {
+
+      const cols = $(row).find('td');
+
+      const key =
+        $(cols[0]).text().trim();
+
+      const value =
+        $(cols[1]).text().trim();
+
+      if (key === 'Infant 1-4 Yrs FOC') {
+        infant = value;
+      }
+    });
+
+    // =========================================
+    // TOTAL PRICE
+    // =========================================
+    let totalPrice = null;
+
+    $('tr').each((_, row) => {
+
+      const cols = $(row).find('td');
+
+      const key =
+        $(cols[0]).text().trim();
+
+      const value =
+        $(cols[1]).text().trim();
+
+      if (key === 'Total') {
+        totalPrice = value;
+      }
+    });
+
+    // =========================================
+    // CUSTOMER NAME
+    // =========================================
+    let customerName = null;
+
+    $('tr').each((_, row) => {
+
+      const cols = $(row).find('td');
+
+      const key =
+        $(cols[0]).text().trim();
+
+      const value =
+        $(cols[1]).text().trim();
+
+      if (key === 'Name') {
+        customerName = value;
+      }
+    });
+
+    // =========================================
+    // CUSTOMER EMAIL
+    // =========================================
+    let customerEmail = null;
+
+    $('tr').each((_, row) => {
+
+      const cols = $(row).find('td');
+
+      const key =
+        $(cols[0]).text().trim();
+
+      const value =
+        $(cols[1]).text().trim();
+
+      if (key === 'Email') {
+        customerEmail = value;
+      }
+    });
+
+    // =========================================
+    // ADDRESS
+    // =========================================
+    let address = null;
+
+    $('tr').each((_, row) => {
+
+      const cols = $(row).find('td');
+
+      const key =
+        $(cols[0]).text().trim();
+
+      const value =
+        $(cols[1]).text().trim();
+
+      if (key === 'Billing Address') {
+        address = value;
+      }
+    });
+
+    // =========================================
+    // CITY
+    // =========================================
+    let city = null;
+
+    $('tr').each((_, row) => {
+
+      const cols = $(row).find('td');
+
+      const key =
+        $(cols[0]).text().trim();
+
+      const value =
+        $(cols[1]).text().trim();
+
+      if (key === 'City') {
+        city = value;
+      }
+    });
+
+    // =========================================
+    // COUNTRY
+    // =========================================
+    let country = null;
+
+    $('tr').each((_, row) => {
+
+      const cols = $(row).find('td');
+
+      const key =
+        $(cols[0]).text().trim();
+
+      const value =
+        $(cols[1]).text().trim();
+
+      if (key === 'Country') {
+        country = value;
+      }
+    });
+
+    // =========================================
+    // CLEAN WEBSITE JSON
+    // =========================================
+    const websiteBooking = {
+
+      tourName,
+
+      packageName,
+
+      tripDate,
+
+      travellers,
+
+      pricing: {
+
+        adult,
+
+        child,
+
+        infant,
+
+        totalPrice,
+      },
+
+      customer: {
+
+        name:
+          customerName,
+
+        email:
+          customerEmail,
+
+        address,
+
+        city,
+
+        country,
+      },
+    };
+
+    console.log(
+      'WEBSITE BOOKING:',
+      JSON.stringify(
+        websiteBooking,
+        null,
+        2,
+      ),
+    );
+
+    // =========================================
+    // FIND MAIN BOOKING TABLE (TRIPADVISOR)
+    // =========================================
+    let bookingTable: any = null;
+
+    $('table').each((_, table) => {
+
+      const text =
+        $(table).text();
+
+      if (
+        text.includes('Booking ref.') &&
+        text.includes('Customer') &&
+        text.includes('Product')
+      ) {
+
+        bookingTable = table;
+
+        return false;
+      }
+    });
+
+    // =========================================
+    // EXTRACT TABLE ROWS
+    // =========================================
+    const bookingData: Record<
+      string,
+      string
+    > = {};
+
+    if (bookingTable) {
+
+      $(bookingTable)
+        .find('tr')
+        .each((_, row) => {
+
+          const cols =
+            $(row).find('td');
+
+          if (cols.length < 2) {
+            return;
+          }
+
+          const key =
+            $(cols[0])
+              .text()
+              .replace(/\s+/g, ' ')
+              .trim();
+
+          const value =
+            $(cols[1])
+              .text()
+              .replace(/\s+/g, ' ')
+              .trim();
+
+          if (!key || !value) {
+            return;
+          }
+
+          bookingData[key] =
+            value;
+        });
+    }
+
+    // =========================================
+    // CLEAN JSON FOR TRIPADVISOR 
+    // =========================================
+    const booking = {
+
+      bookingRef:
+        bookingData[
+        'Booking ref.'
+        ] || null,
+
+      productBookingRef:
+        bookingData[
+        'Product booking ref.'
+        ] || null,
+
+      externalBookingRef:
+        bookingData[
+        'Ext. booking ref'
+        ] || null,
+
+      product:
+        bookingData[
+        'Product'
+        ] || null,
+
+      supplier:
+        bookingData[
+        'Supplier'
+        ] || null,
+
+      soldBy:
+        bookingData[
+        'Sold by'
+        ] || null,
+
+      bookingChannel:
+        bookingData[
+        'Booking channel'
+        ] || null,
+
+      customer: {
+
+        name:
+          bookingData[
+          'Customer'
+          ] || null,
+
+        email:
+          bookingData[
+          'Customer email'
+          ] || null,
+
+        phone:
+          bookingData[
+          'Customer phone'
+          ] || null,
+      },
+
+      tour: {
+
+        date:
+          bookingData[
+          'Date'
+          ] || null,
+
+        rate:
+          bookingData[
+          'Rate'
+          ] || null,
+
+        pax:
+          bookingData[
+          'PAX'
+          ] || null,
+
+        pickup:
+          bookingData[
+          'Pick-up'
+          ] || null,
+
+        guidedLanguages:
+          bookingData[
+          'Guided languages'
+          ] || null,
+      },
+
+      extras:
+        bookingData[
+        'Extras'
+        ] || null,
+
+      created:
+        bookingData[
+        'Created'
+        ] || null,
+
+      notes:
+        bookingData['Notes'] || null,
+
+      price:
+        bookingData['Notes']
+          ?.match(
+            /Viator amount:\s*([A-Z]{3}\s*\d+(\.\d+)?)/,
+          )?.[1] || null,
+    };
 
     return {
+
       id: message.id,
+
       threadId:
         message.threadId,
 
@@ -261,27 +845,23 @@ export class GmailService {
       snippet:
         message.snippet,
 
-      body,
+      booking,
+      // html, // full HTML content (for debugging)
+      websiteBooking
     };
   }
-
   // =========================================
   // PROCESS HISTORY EVENTS
   // =========================================
   async processHistory(
     historyId: string,
   ) {
+
     try {
 
-      // =========================================
-      // LOAD PREVIOUS HISTORY ID
-      // =========================================
       const lastHistoryId =
         this.storage.getLastHistoryId();
 
-      // =========================================
-      // FETCH HISTORY CHANGES
-      // =========================================
       const history =
         await this.getHistory(
           lastHistoryId || historyId,
@@ -290,28 +870,16 @@ export class GmailService {
       const histories =
         history.history || [];
 
-      // =========================================
-      // LOOP THROUGH HISTORY EVENTS
-      // =========================================
       for (const item of histories) {
 
-        // =========================================
-        // NEW EMAILS ARE IN messagesAdded
-        // =========================================
         const messagesAdded =
           item.messagesAdded || [];
 
         for (const added of messagesAdded) {
 
-          // =========================================
-          // REAL MESSAGE OBJECT
-          // =========================================
           const msg =
             added.message;
 
-          // =========================================
-          // VALIDATE MESSAGE
-          // =========================================
           if (!msg?.id) {
             continue;
           }
@@ -347,11 +915,15 @@ export class GmailService {
             );
 
           // =========================================
-          // FINAL PARSED RESULT
+          // FINAL RESULT
           // =========================================
           console.log(
             'PARSED EMAIL:',
-            parsedEmail,
+            JSON.stringify(
+              parsedEmail,
+              null,
+              2,
+            ),
           );
 
           // =========================================
@@ -364,7 +936,7 @@ export class GmailService {
       }
 
       // =========================================
-      // UPDATE LATEST HISTORY ID
+      // UPDATE HISTORY ID
       // =========================================
       this.storage.saveLastHistoryId(
         historyId.toString(),
@@ -383,6 +955,7 @@ export class GmailService {
   // HANDLE PUBSUB WEBHOOK
   // =========================================
   async handleWebhook(body: any) {
+
     try {
 
       console.log(
@@ -394,9 +967,10 @@ export class GmailService {
         body.message?.data;
 
       // =========================================
-      // VALIDATE PUBSUB PAYLOAD
+      // VALIDATE PUBSUB DATA
       // =========================================
       if (!base64Data) {
+
         return {
           success: false,
           message:
@@ -405,7 +979,7 @@ export class GmailService {
       }
 
       // =========================================
-      // DECODE PUBSUB PAYLOAD
+      // DECODE PUBSUB
       // =========================================
       const decoded = JSON.parse(
         Buffer.from(
@@ -423,6 +997,7 @@ export class GmailService {
       // VALIDATE HISTORY ID
       // =========================================
       if (!decoded.historyId) {
+
         return {
           success: false,
           message:
@@ -437,7 +1012,7 @@ export class GmailService {
         decoded.historyId.toString();
 
       // =========================================
-      // PROCESS HISTORY SAFELY
+      // PROCESS HISTORY
       // =========================================
       await this.processHistory(
         historyId,
